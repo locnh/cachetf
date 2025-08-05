@@ -270,3 +270,4 @@ func (s *LocalStorage) DeleteByPrefix(ctx context.Context, prefix string) (int, 
 
 	return deletedCount, nil
 }
+

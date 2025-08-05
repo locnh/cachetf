@@ -20,8 +20,15 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/sirupsen/logrus"
 
+	"cachetf/internal/config"
 	"cachetf/internal/storage"
 )
+
+// IndexCacheEntry represents a cached provider index
+type IndexCacheEntry struct {
+	Data      []byte
+	ExpiresAt time.Time
+}
 
 // RegistryHandler handles Terraform registry API requests
 type RegistryHandler struct {
@@ -29,6 +36,8 @@ type RegistryHandler struct {
 	httpClient *http.Client
 	apiVersion string
 	storage    storage.Storage
+	config     *config.CacheConfig
+	indexCache map[string]*IndexCacheEntry
 	mu         sync.RWMutex // Protects concurrent access to the cache
 }
 
@@ -102,18 +111,27 @@ type IndexResponse struct {
 }
 
 // NewRegistryHandler creates a new RegistryHandler
-func NewRegistryHandler(logger *logrus.Logger, storage storage.Storage) *RegistryHandler {
+func NewRegistryHandler(logger *logrus.Logger, storage storage.Storage, cacheConfig *config.CacheConfig) *RegistryHandler {
 	// Create HTTP client with timeout
 	httpClient := &http.Client{
 		Timeout: 30 * time.Second,
 	}
 
-	return &RegistryHandler{
+	handler := &RegistryHandler{
 		logger:     logger,
 		httpClient: httpClient,
 		apiVersion: "1.0.0",
 		storage:    storage,
+		config:     cacheConfig,
+		indexCache: make(map[string]*IndexCacheEntry),
 	}
+
+	// Start cache cleanup goroutine if caching is enabled
+	if cacheConfig.CacheVersionLists {
+		go handler.cacheCleanup()
+	}
+
+	return handler
 }
 
 // getCacheKey returns the storage key for a cached file in the format:
@@ -285,6 +303,29 @@ func (h *RegistryHandler) GetProviderIndex(c *gin.Context) {
 		return
 	}
 
+	// Check cache if enabled
+	if h.config.CacheVersionLists {
+		cacheKey := fmt.Sprintf("%s/%s/%s/versions", registry, namespace, provider)
+		
+		h.mu.RLock()
+		entry, exists := h.indexCache[cacheKey]
+		h.mu.RUnlock()
+		
+		if exists && time.Now().Before(entry.ExpiresAt) {
+			h.logger.WithField("cache_key", cacheKey).Debug("Serving provider versions from cache")
+			
+			// Parse and return cached data
+			var cachedResponse IndexResponse
+			if err := json.Unmarshal(entry.Data, &cachedResponse); err == nil {
+				c.JSON(http.StatusOK, cachedResponse)
+				return
+			} else {
+				// If unmarshaling fails, continue to fetch fresh data
+				h.logger.WithError(err).WithField("cache_key", cacheKey).Error("Failed to unmarshal cached data")
+			}
+		}
+	}
+
 	// Build the registry API URL
 	baseURL := registry
 	if !strings.HasPrefix(baseURL, "http") {
@@ -347,15 +388,39 @@ func (h *RegistryHandler) GetProviderIndex(c *gin.Context) {
 		versionsMap[v.Version] = struct{}{}
 	}
 
+	// Create response object
+	response := IndexResponse{
+		Versions: versionsMap,
+	}
+
+	// Cache the response if enabled
+	if h.config.CacheVersionLists {
+		cacheKey := fmt.Sprintf("%s/%s/%s/versions", registry, namespace, provider)
+		responseData, err := json.Marshal(response)
+		if err == nil {
+			h.mu.Lock()
+			h.indexCache[cacheKey] = &IndexCacheEntry{
+				Data:      responseData,
+				ExpiresAt: time.Now().Add(h.config.VersionListTTL),
+			}
+			h.mu.Unlock()
+			
+			h.logger.WithFields(logrus.Fields{
+				"cache_key": cacheKey,
+				"ttl":       h.config.VersionListTTL.String(),
+			}).Debug("Cached provider versions")
+		} else {
+			h.logger.WithError(err).Error("Failed to marshal response for caching")
+		}
+	}
+
 	h.logger.WithFields(logrus.Fields{
 		"provider": provider,
 		"versions": len(versionsMap),
 	}).Info("Returning provider versions")
 
 	// Return the versions in the expected format with empty objects as values
-	c.JSON(http.StatusOK, gin.H{
-		"versions": versionsMap,
-	})
+	c.JSON(http.StatusOK, response)
 }
 
 // GetProviderVersion returns the provider version details
@@ -391,49 +456,7 @@ func (h *RegistryHandler) GetProviderVersion(c *gin.Context) {
 		"version":   version,
 	}).Info("Fetching provider version details")
 
-	// Build the registry API URL
-	baseURL := registry
-	if !strings.HasPrefix(baseURL, "http") {
-		baseURL = "https://" + baseURL
-	}
-	url := fmt.Sprintf("%s/v1/providers/%s/%s/versions", baseURL, namespace, provider)
-
-	h.logger.WithField("url", url).Debug("Fetching provider versions from registry")
-
-	// Make the request to the registry
-	req, err := http.NewRequest("GET", url, nil)
-	if err != nil {
-		h.logger.WithError(err).Error("Failed to create request")
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "internal server error"})
-		return
-	}
-
-	// Add Terraform user agent
-	req.Header.Set("User-Agent", "Terraform/1.0.0")
-
-	resp, err := h.httpClient.Do(req)
-	if err != nil {
-		h.logger.WithError(err).Error("Failed to fetch provider versions")
-		c.JSON(http.StatusBadGateway, gin.H{"error": "failed to fetch provider versions"})
-		return
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(resp.Body)
-
-	if resp.StatusCode != http.StatusOK {
-		h.logger.WithFields(logrus.Fields{
-			"status": resp.Status,
-			"body":   string(body),
-		}).Error("Unexpected response from registry")
-		c.JSON(http.StatusBadGateway, gin.H{
-			"error":  "failed to fetch provider versions",
-			"status": resp.Status,
-		})
-		return
-	}
-
-	// Parse the response
+	// Check cache for provider versions if enabled
 	var versionsResp struct {
 		ID       string `json:"id"`
 		Versions []struct {
@@ -446,10 +469,95 @@ func (h *RegistryHandler) GetProviderVersion(c *gin.Context) {
 		} `json:"versions"`
 	}
 
-	if err := json.Unmarshal(body, &versionsResp); err != nil {
-		h.logger.WithError(err).Error("Failed to parse provider versions response")
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to parse provider versions"})
-		return
+	var fromCache bool
+	if h.config.CacheVersionLists {
+		cacheKey := fmt.Sprintf("%s/%s/%s/version_details", registry, namespace, provider)
+		
+		h.mu.RLock()
+		entry, exists := h.indexCache[cacheKey]
+		h.mu.RUnlock()
+		
+		if exists && time.Now().Before(entry.ExpiresAt) {
+			h.logger.WithField("cache_key", cacheKey).Debug("Using cached provider version details")
+			
+			if err := json.Unmarshal(entry.Data, &versionsResp); err == nil {
+				fromCache = true
+			} else {
+				h.logger.WithError(err).WithField("cache_key", cacheKey).Error("Failed to unmarshal cached version details")
+			}
+		}
+	}
+
+	if !fromCache {
+		// Build the registry API URL
+		baseURL := registry
+		if !strings.HasPrefix(baseURL, "http") {
+			baseURL = "https://" + baseURL
+		}
+		url := fmt.Sprintf("%s/v1/providers/%s/%s/versions", baseURL, namespace, provider)
+
+		h.logger.WithField("url", url).Debug("Fetching provider versions from registry")
+
+		// Make the request to the registry
+		req, err := http.NewRequest("GET", url, nil)
+		if err != nil {
+			h.logger.WithError(err).Error("Failed to create request")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "internal server error"})
+			return
+		}
+
+		// Add Terraform user agent
+		req.Header.Set("User-Agent", "Terraform/1.0.0")
+
+		resp, err := h.httpClient.Do(req)
+		if err != nil {
+			h.logger.WithError(err).Error("Failed to fetch provider versions")
+			c.JSON(http.StatusBadGateway, gin.H{"error": "failed to fetch provider versions"})
+			return
+		}
+		defer resp.Body.Close()
+
+		body, _ := io.ReadAll(resp.Body)
+
+		if resp.StatusCode != http.StatusOK {
+			h.logger.WithFields(logrus.Fields{
+				"status": resp.Status,
+				"body":   string(body),
+			}).Error("Unexpected response from registry")
+			c.JSON(http.StatusBadGateway, gin.H{
+				"error":  "failed to fetch provider versions",
+				"status": resp.Status,
+			})
+			return
+		}
+
+		// Parse the response
+		if err := json.Unmarshal(body, &versionsResp); err != nil {
+			h.logger.WithError(err).Error("Failed to parse provider versions response")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to parse provider versions"})
+			return
+		}
+
+		// Cache the response if enabled
+		if h.config.CacheVersionLists {
+			cacheKey := fmt.Sprintf("%s/%s/%s/version_details", registry, namespace, provider)
+			responseData, err := json.Marshal(versionsResp)
+			if err == nil {
+				h.mu.Lock()
+				h.indexCache[cacheKey] = &IndexCacheEntry{
+					Data:      responseData,
+					ExpiresAt: time.Now().Add(h.config.VersionListTTL),
+				}
+				h.mu.Unlock()
+				
+				h.logger.WithFields(logrus.Fields{
+					"cache_key": cacheKey,
+					"ttl":       h.config.VersionListTTL.String(),
+				}).Debug("Cached provider version details")
+			} else {
+				h.logger.WithError(err).Error("Failed to marshal version details for caching")
+			}
+		}
 	}
 
 	// Build the response with all available versions
@@ -730,5 +838,70 @@ func (h *RegistryHandler) DownloadProvider(c *gin.Context) {
 			}
 			break
 		}
+	}
+}
+
+// cacheCleanup runs a background goroutine to periodically clean up expired cache entries
+func (h *RegistryHandler) cacheCleanup() {
+	// Clean up every 10 minutes
+	ticker := time.NewTicker(10 * time.Minute)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		h.cleanExpiredEntries()
+	}
+}
+
+// cleanExpiredEntries removes expired entries from the cache
+func (h *RegistryHandler) cleanExpiredEntries() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	now := time.Now()
+	expiredKeys := make([]string, 0)
+
+	// Find expired entries
+	for key, entry := range h.indexCache {
+		if now.After(entry.ExpiresAt) {
+			expiredKeys = append(expiredKeys, key)
+		}
+	}
+
+	// Remove expired entries
+	for _, key := range expiredKeys {
+		delete(h.indexCache, key)
+	}
+
+	if len(expiredKeys) > 0 {
+		h.logger.WithFields(logrus.Fields{
+			"expired_count": len(expiredKeys),
+			"total_cached":  len(h.indexCache),
+		}).Debug("Cleaned up expired cache entries")
+	}
+}
+
+// CacheStats returns statistics about the in-memory cache
+type CacheStats struct {
+	TotalEntries   int `json:"total_entries"`
+	ExpiredEntries int `json:"expired_entries"`
+}
+
+// GetCacheStats returns current cache statistics
+func (h *RegistryHandler) GetCacheStats() CacheStats {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	now := time.Now()
+	expired := 0
+	
+	for _, entry := range h.indexCache {
+		if now.After(entry.ExpiresAt) {
+			expired++
+		}
+	}
+
+	return CacheStats{
+		TotalEntries:   len(h.indexCache),
+		ExpiredEntries: expired,
 	}
 }

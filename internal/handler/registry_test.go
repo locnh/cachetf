@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
+	"cachetf/internal/config"
 	"github.com/gin-gonic/gin"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
@@ -98,7 +100,10 @@ func TestGetProviderVersion(t *testing.T) {
 
 			// Create handler with mock storage
 			logger := logrus.New()
-			handler := NewRegistryHandler(logger, mockStorage)
+			handler := NewRegistryHandler(logger, mockStorage, &config.CacheConfig{
+				CacheVersionLists: false, // Disable caching for tests
+				VersionListTTL:    time.Hour,
+			})
 
 			// Create a response recorder
 			w := httptest.NewRecorder()
@@ -263,7 +268,10 @@ func TestGetProviderIndex(t *testing.T) {
 
 			// Create handler with mock storage
 			logger := logrus.New()
-			handler := NewRegistryHandler(logger, mockStorage)
+			handler := NewRegistryHandler(logger, mockStorage, &config.CacheConfig{
+				CacheVersionLists: false, // Disable caching for tests
+				VersionListTTL:    time.Hour,
+			})
 
 			// Create a response recorder
 			w := httptest.NewRecorder()

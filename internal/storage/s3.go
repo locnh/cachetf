@@ -256,3 +256,4 @@ func (s *S3Storage) DeleteByPrefix(ctx context.Context, prefix string) (int, err
 
 	return deletedCount, nil
 }
+

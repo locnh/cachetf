@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 
+	"cachetf/internal/config"
 	"cachetf/internal/handler"
 	"cachetf/internal/storage"
 
@@ -22,7 +23,7 @@ func SetupRoutes(router *gin.Engine, config *Config) {
 
 	// Create handlers with logger and storage
 	logger := logrus.StandardLogger()
-	registryHandler := handler.NewRegistryHandler(logger, config.Storage)
+	registryHandler := handler.NewRegistryHandler(logger, config.Storage, config.CacheConfig)
 	cacheHandler := handler.NewCacheHandler(config.Storage, logger)
 
 	// Health check endpoint
@@ -125,6 +126,7 @@ func SetupRoutes(router *gin.Engine, config *Config) {
 
 // Config holds the configuration for routes
 type Config struct {
-	URIPrefix string
-	Storage   storage.Storage
+	URIPrefix   string
+	Storage     storage.Storage
+	CacheConfig *config.CacheConfig
 }

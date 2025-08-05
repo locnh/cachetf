@@ -39,7 +39,8 @@ func main() {
 
 	// Initialize storage
 	var store storage.Storage
-	if cfg.StorageType == "s3" {
+	switch cfg.StorageType {
+	case config.StorageTypeS3:
 		s3Config := &storage.S3Config{
 			Bucket: cfg.S3.Bucket,
 			Region: cfg.S3.Region,
@@ -48,7 +49,26 @@ func main() {
 		if err != nil {
 			logrus.Fatalf("Failed to initialize S3 storage: %v", err)
 		}
-	} else {
+	case config.StorageTypeGCP:
+		gcpConfig := &storage.GCPConfig{
+			Bucket:    cfg.GCP.Bucket,
+			ProjectID: cfg.GCP.ProjectID,
+		}
+		store, err = storage.NewGCPStorage(gcpConfig, logrus.StandardLogger())
+		if err != nil {
+			logrus.Fatalf("Failed to initialize GCP storage: %v", err)
+		}
+	case config.StorageTypeAzure:
+		azureConfig := &storage.AzureConfig{
+			AccountName:      cfg.Azure.AccountName,
+			Container:        cfg.Azure.Container,
+			ConnectionString: cfg.Azure.ConnectionString,
+		}
+		store, err = storage.NewAzureStorage(azureConfig, logrus.StandardLogger())
+		if err != nil {
+			logrus.Fatalf("Failed to initialize Azure storage: %v", err)
+		}
+	default:
 		// Default to local filesystem storage
 		store = storage.NewLocalStorage(cfg.CacheDir, logrus.StandardLogger())
 	}
@@ -58,8 +78,9 @@ func main() {
 
 	// Setup routes
 	routes.SetupRoutes(r, &routes.Config{
-		URIPrefix: cfg.URIPrefix,
-		Storage:   store,
+		URIPrefix:   cfg.URIPrefix,
+		Storage:     store,
+		CacheConfig: &cfg.Cache,
 	})
 
 	// Create metrics server
